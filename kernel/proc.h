@@ -91,17 +91,38 @@ struct proc {
   int killed;                  // If non-zero, have been killed
   int xstate;                  // Exit status to be returned to parent's wait
   int pid;                     // Process ID
-
+  int no_of_syscall;           // Counts the number of syscall by that particular process
+  int pticks;                  // no of ticks consumed in diff time slices
+  int qticks[NQUEUE];          // no of ticks per level
+  int times_scheduled;                  // no of times process rescheduled
+  int dSyscount;               // No of syscall in current time slice
+  int qlevel;                  // current level in priority queue
   // wait_lock must be held when using this:
   struct proc *parent;         // Parent process
 
   // these are private to the process, so p->lock need not be held.
   uint64 kstack;               // Virtual address of kernel stack
-  uint64 sz;                   // Size of process memory (bytes)
+  uint64 sz;                   // Size of prhocess memory (bytes)
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  //PA3
+  int page_faults;
+  int page_evicted;
+  int page_swap_in;
+  int page_swap_out;
+  int resident_pages;
 };
+
+struct queue{//it contains a list of processes
+  struct spinlock lock;
+  struct proc* proc[NPROC];
+  int head;
+  int tail;
+};
+
+

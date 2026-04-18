@@ -8,7 +8,8 @@ struct spinlock;
 struct sleeplock;
 struct stat;
 struct superblock;
-
+struct mlfqinfo;
+struct vmstats;
 // bio.c
 void            binit(void);
 struct buf*     bread(uint, uint);
@@ -92,7 +93,9 @@ struct cpu*     mycpu(void);
 struct proc*    myproc();
 void            procinit(void);
 void            scheduler(void) __attribute__((noreturn));
-void            sched(void);
+//definition of the custom scheduler
+void            MLFQ_scheduler(void) __attribute__((noreturn));
+void            sched(void); 
 void            sleep(void*, struct spinlock*);
 void            userinit(void);
 int             kwait(uint64);
@@ -101,6 +104,15 @@ void            yield(void);
 int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
+int             kgetppid(void);
+int             kgetnumchild(uint64);
+int             kgetchildsyscount(int);
+void            proc_push(struct proc*);//to insert in queue
+void            proc_pop(int);//to remove from queue
+void            event_tick(struct proc*);
+void            qinit(void);
+int             kgetmlfqinfo(int pid, uint64 info_ptr);
+int             kgetvmstats(int pid,uint64 info_ptr);
 
 // swtch.S
 void            swtch(struct context*, struct context*);
@@ -151,6 +163,7 @@ void            uartputc_sync(int);
 int             uartgetc(void);
 
 // vm.c
+void            swap_init(void);
 void            kvminit(void);
 void            kvminithart(void);
 void            kvmmap(pagetable_t, uint64, uint64, uint64, int);
@@ -158,7 +171,7 @@ int             mappages(pagetable_t, uint64, uint64, uint64, int);
 pagetable_t     uvmcreate(void);
 uint64          uvmalloc(pagetable_t, uint64, uint64, int);
 uint64          uvmdealloc(pagetable_t, uint64, uint64);
-int             uvmcopy(pagetable_t, pagetable_t, uint64);
+int             uvmcopy(pagetable_t, pagetable_t, uint64, struct proc*);
 void            uvmfree(pagetable_t, uint64);
 void            uvmunmap(pagetable_t, uint64, uint64, int);
 void            uvmclear(pagetable_t, uint64);
@@ -169,6 +182,8 @@ int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, int);
+uint64          evict_page();
+void*           get_swap_addr(int);
 
 // plic.c
 void            plicinit(void);

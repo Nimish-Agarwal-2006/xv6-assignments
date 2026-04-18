@@ -5,18 +5,45 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "stat.h"
+
+#define NFRAMES ((PHYSTOP - KERNBASE)/PGSIZE)
+#define MAX_SP 128
+#define SWAP_BASE PHYSTOP
+#define log
+
+struct frame{
+  uint8 is_used;
+  struct proc* p;
+  uint64 va;
+  uint8 rb;
+};
+
+struct frametable_t{
+  struct frame f[NFRAMES];
+  struct spinlock lock;
+  int clock_p;
+};
+extern struct frametable_t frametable;
+extern uint8 swap_mask[MAX_SP];
 
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
+
+
+struct queue mlfq[NQUEUE];
 
 struct proc *initproc;
 
 int nextpid = 1;
 struct spinlock pid_lock;
 
+
 extern void forkret(void);
 static void freeproc(struct proc *p);
+
+
 
 extern char trampoline[]; // trampoline.S
 
@@ -25,6 +52,55 @@ extern char trampoline[]; // trampoline.S
 // memory model when using p->parent.
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
+
+int ticks_max[NQUEUE];
+
+void
+qinit(void)
+{
+  for(int i=0;i<NQUEUE;i++)
+  {
+    mlfq[i].tail=0;
+  }
+  ticks_max[0]=2;
+  for(int i=1;i<NQUEUE;i++)
+  ticks_max[i]=ticks_max[i-1]*2;
+}
+
+
+//to push a proc in its designated queue
+void 
+proc_push(struct proc* p)
+{
+  int l=p->qlevel;
+  struct queue* q= &mlfq[l];
+  acquire(&q->lock);
+  int tail=q->tail;
+  if(tail<NPROC)
+  {
+    q->proc[tail]=p;
+    tail++;
+  }
+  q->tail=tail;
+  release(&q->lock);
+}
+
+void
+pop_proc(int level)
+{
+  struct queue* q=&mlfq[level];
+  if(q->tail<1)return;
+  if(q->tail>0)
+  {
+    for(int i=1;i<q->tail;i++)
+    {
+      q->proc[i-1]=q->proc[i];
+    }
+  }
+  q->tail--;
+}
+
+
 
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
@@ -125,6 +201,7 @@ found:
   p->pid = allocpid();
   p->state = USED;
 
+
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
@@ -145,7 +222,18 @@ found:
   memset(&p->context, 0, sizeof(p->context));
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
-
+  p->qlevel=0;
+  p->no_of_syscall=0;
+  p->pticks=0;
+  p->times_scheduled=0;
+  p->dSyscount=0;
+  for(int i=0;i< NQUEUE;i++)
+  p->qticks[i]=0;
+  p->page_evicted=0;
+  p->page_faults=0;
+  p->page_swap_in=0;
+  p->page_swap_out=0;
+  p->resident_pages=0;
   return p;
 }
 
@@ -269,10 +357,45 @@ kfork(void)
   }
 
   // Copy user memory from parent to child.
-  if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
+  if(uvmcopy(p->pagetable, np->pagetable, p->sz,np) < 0){
     freeproc(np);
     release(&np->lock);
     return -1;
+  }
+
+
+  for(uint64 k=0;k<np->sz;k+=PGSIZE)
+  {
+    pte_t *pte= walk(np->pagetable,k,0);
+    if(pte && (*pte &PTE_S))
+    {
+      int swap_index= (*pte)>>10;
+      uint64 mem =(uint64) kalloc();
+      if(mem==0)
+      mem=evict_page();
+      acquire(&frametable.lock);
+      struct frame *f =&frametable.f[(mem-KERNBASE)/PGSIZE];
+      f->is_used=1;
+      f->p=np;
+      f->va=k;
+      f->rb=1;
+      release(&frametable.lock);
+      memmove((void*)mem,get_swap_addr(swap_index),PGSIZE);
+
+      pte_t *child_pte=walk(np->pagetable,k,1);
+      *child_pte=PA2PTE(mem)| PTE_V | PTE_U | PTE_R | PTE_W;
+    }
+    else if(pte && (*pte & PTE_V))
+    {
+      uint64 pa = PTE2PA(*pte);
+      acquire(&frametable.lock);
+      struct frame *f = &frametable.f[(pa - KERNBASE) / PGSIZE];
+      f->is_used=0;
+      f->p=np;
+      f->va=k;
+      f->rb=1;
+      release(&frametable.lock);
+    }
   }
   np->sz = p->sz;
 
@@ -300,6 +423,9 @@ kfork(void)
 
   acquire(&np->lock);
   np->state = RUNNABLE;
+
+  proc_push(np);
+
   release(&np->lock);
 
   return pid;
@@ -488,6 +614,161 @@ sched(void)
   swtch(&p->context, &mycpu()->context);
   mycpu()->intena = intena;
 }
+//custom MLFQ scheduler
+void MLFQ_scheduler(void)
+{
+  struct proc *p;
+  struct cpu *c = mycpu();
+
+  c->proc = 0;
+  static int last_boost = 0;
+
+  for(;;){
+    intr_on();
+    intr_off();
+
+    // Get ticks safely
+    acquire(&tickslock);
+    uint gticks = ticks;
+    release(&tickslock);
+
+    // Priority Boost every 128 ticks (only on CPU 0)
+    if(cpuid() == 0 && gticks > 0 && gticks % 128 == 0 && gticks != last_boost){
+      last_boost = gticks;
+
+      // Clear all queues
+      for(int qi = 0; qi < NQUEUE; qi++){
+        acquire(&mlfq[qi].lock);
+        mlfq[qi].tail = 0;
+        release(&mlfq[qi].lock);
+      }
+
+      // Reinsert valid processes into highest priority queue
+      for(p = proc; p < &proc[NPROC]; p++){
+        acquire(&p->lock);
+
+        if(p->state != UNUSED && p->state != ZOMBIE && p->state!=SLEEPING){
+          p->qlevel = 0;
+          p->pticks = 0;
+
+          release(&p->lock);  // release before acquiring queue lock
+
+          acquire(&mlfq[0].lock);
+          if(mlfq[0].tail < NPROC){
+            mlfq[0].proc[mlfq[0].tail++] = p;
+          }
+          release(&mlfq[0].lock);
+
+        } else {
+          release(&p->lock);
+        }
+      }
+    }
+
+    int found = 0;
+
+    // Traverse queues from high to low priority
+    for(int qi = 0; qi < NQUEUE; qi++){
+      struct queue *q = &mlfq[qi];
+
+      acquire(&q->lock);
+
+      if(q->tail == 0){
+        release(&q->lock);
+        continue;
+      }
+
+      // Pick first process
+      p = q->proc[0];
+
+      // Pop from queue (shift left)
+      for(int j = 1; j < q->tail; j++){
+        q->proc[j-1] = q->proc[j];
+      }
+      q->tail--;
+
+      release(&q->lock);
+
+      acquire(&p->lock);
+
+      if(p->state == RUNNABLE){
+
+
+
+        p->state = RUNNING;
+        c->proc = p;
+        p->times_scheduled++;
+
+        swtch(&c->context, &p->context);
+
+        // Back from process
+        c->proc = 0;
+        found = 1;
+
+        release(&p->lock);
+        break;
+      }
+
+      release(&p->lock);
+    }
+
+    // If no runnable process found → sleep CPU
+    if(found == 0){
+      asm volatile("wfi");
+    }
+  }
+}
+
+
+void
+event_tick(struct proc* p)
+{
+  int to_yeild=0;
+  acquire(&p->lock);
+  //increment ticks
+  int ptick= ++(p->pticks);
+  int level=p->qlevel;
+  p->qticks[level]++;
+  int diff_syscount=p->no_of_syscall-p->dSyscount;
+
+//Process exhausted its time slice in this level
+  if(ptick>=ticks_max[level])
+  {
+    p->pticks=0;
+    p->dSyscount=p->no_of_syscall;
+    if(diff_syscount<ptick && level< NQUEUE-1)
+    {
+      p->qlevel++;
+    }
+    to_yeild=1;
+  }
+  else
+  {
+    // then we check if time slice not exhausted then any higher priority process exists if yes then we switch this process out
+    struct queue* q;
+    for(int i=0;i<level;i++)
+    {
+      q= &mlfq[i];
+      acquire(&q->lock);
+      if(q->tail!=0)
+      {
+        to_yeild=1;
+        release(&q->lock);
+        break;
+      }
+      release(&q->lock);
+    }
+  }
+  if(to_yeild)
+  {
+    p->state=RUNNABLE;
+    proc_push(p);
+    sched();
+  }
+  release(&p->lock);
+}
+
+
 
 // Give up the CPU for one scheduling round.
 void
@@ -580,11 +861,15 @@ wakeup(void *chan)
       acquire(&p->lock);
       if(p->state == SLEEPING && p->chan == chan) {
         p->state = RUNNABLE;
+        proc_push(p);
       }
       release(&p->lock);
     }
   }
 }
+
+
+
 
 // Kill the process with the given pid.
 // The victim won't exit until it tries to return
@@ -684,7 +969,143 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
-    printf("%d %s %s", p->pid, state, p->name);
+    printf("PID: %d | State: %s | Name: %s ", 
+            p->pid, state, p->name);
     printf("\n");
   }
+}
+
+int 
+kgetppid(void)
+{
+  struct proc *pr=myproc();
+  //if the parent of proc is not alive or is init then give -1
+  if(pr== initproc)
+  return -1;
+
+  acquire(&wait_lock);
+  int ch=0;
+  if(pr->parent ==initproc || killed(pr->parent)==1)
+  {
+    ch=-1;
+  }
+  else
+  ch=pr->parent->pid;
+  release(&wait_lock);
+  return ch;
+}
+
+int 
+kgetnumchild(uint64 addr)
+{
+  struct proc* pp;
+  struct proc* p=myproc();
+  int numchild=0;
+  acquire(&wait_lock);
+  numchild=0;
+  for(pp=proc; pp< & proc[NPROC];pp++)
+  {
+    if(pp->parent==p)
+    {
+      acquire(&pp->lock);
+      if(pp->state!=ZOMBIE && pp->killed!=1)
+      {
+        numchild++;
+      }
+      release(&pp->lock);
+    }
+  }
+  release(&wait_lock);
+  return numchild;
+}
+
+int 
+kgetchildsyscount(int pid)
+{
+  struct proc *pp;
+  struct proc* p=myproc();
+  int childsyscount=-1;
+  int found=0;
+  acquire(&wait_lock);
+  for(pp=proc; pp<&proc[NPROC];pp++)
+  {
+    if(pp->parent==p)
+    {
+      acquire(&pp->lock);
+      if(pp->pid==pid)
+      {
+        childsyscount=pp->no_of_syscall;
+        found=1;
+      }
+      release(&pp->lock);
+      if(found)
+      break;
+    }
+  }
+  release(&wait_lock);
+  return childsyscount;
+
+}
+
+int 
+kgetmlfqinfo(int pid,uint64 info_ptr)
+{
+  int found=0;
+  struct proc*p;
+  struct mlfqinfo info;
+  acquire(&wait_lock);
+  for(p=proc;p<&proc[NPROC];p++)
+  {
+    acquire(&p->lock);
+    if(p->pid ==pid && p->state !=UNUSED)
+    {
+      info.level=p->qlevel;
+      info.times_scheduled=p->times_scheduled;
+      info.total_syscalls=p->no_of_syscall;
+      for(int i=0;i<NQUEUE;i++)
+      info.ticks[i]=p->qticks[i];
+      found=1;
+      release(&p->lock);
+      break;
+    }
+    release(&p->lock);
+  }
+  release(&wait_lock);
+  if(found==0)
+  return -1;
+
+  if(copyout(myproc()->pagetable, info_ptr, (char*)&info, sizeof(info))< 0){
+    return -1;
+  }
+  return 0;
+}
+
+int 
+kgetvmstats(int pid,uint64 info_ptr)
+{
+  int found=0;
+  struct proc* p;
+  struct vmstats info;
+  acquire(&wait_lock);
+  for(p=proc;p<&proc[NPROC];p++)
+  {
+    if(p->pid==pid && p->state!=UNUSED)
+    {
+      info.page_faults=p->page_faults;
+      info.page_evicted=p->page_evicted;
+      info.pages_swap_in=p->page_swap_in;
+      info.pages_swap_out=p->page_swap_out;
+      info.resident_pages=p->resident_pages;
+      found=1;
+      break;
+    }
+  }
+  release(&wait_lock);
+  if(!found)
+  return -1;
+  if(copyout(myproc()->pagetable, info_ptr, (char*)&info, sizeof(info))< 0){
+    return -1;
+  }
+  return 0;
+
 }

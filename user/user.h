@@ -1,7 +1,8 @@
 #define SBRK_ERROR ((char *)-1)
 
 struct stat;
-
+struct mlfqinfo;
+struct vmstats;
 // system calls
 int fork(void);
 int exit(int) __attribute__((noreturn));
@@ -21,10 +22,19 @@ int mkdir(const char*);
 int chdir(const char*);
 int dup(int);
 int getpid(void);
+int getpid2(void);
+int getppid(void);
+int getnumchild(void);
+int getsyscount(void);
+int getchildsyscount(int);
+int getlevel(void);
+int getpinfo(void);
+int getmlfqinfo(int pid, struct mlfqinfo *info);
+int getvmstats(int pid, struct vmstats* info);
 char* sys_sbrk(int,int);
 int pause(int);
 int uptime(void);
-
+int hello(void);
 // ulib.c
 int stat(const char*, struct stat*);
 char* strcpy(char*, const char*);

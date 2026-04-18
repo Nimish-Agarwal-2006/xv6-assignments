@@ -7,15 +7,181 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#define NFRAMES ((PHYSTOP-KERNBASE)/PGSIZE)
+#define SWAP_SIZE (4096*256)   // 16 MB swap space
+#define MAX_SP (SWAP_SIZE / PGSIZE)    // 4096 swap slots
+#define SWAP_BASE PHYSTOP
 
+uint8 swap_mask[MAX_SP];
+struct spinlock swap_l;
+char swap_space[MAX_SP][PGSIZE];
+struct spinlock swap_lock;
 /*
  * the kernel's page table.
  */
+// struct frame that stores if it is used, the process that owns it, the virtual address and the reference bit used by the clock algorithm.
+struct frame 
+{
+  uint8 is_used;
+  struct proc* p;
+  uint64 va;
+  uint8 rb;
+};
+//frametable is an array of frames including a lock for concurrency handling and clock_p storing the clock pointer position
+struct frametable_t{
+  struct frame f[NFRAMES];
+  struct spinlock lock;
+  int clock_p;
+}frametable;
+
 pagetable_t kernel_pagetable;
 
 extern char etext[];  // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[]; // trampoline.S
+
+void swap_init(void) {
+  initlock(&swap_lock, "swap_lock");
+  
+  acquire(&swap_lock);
+  for(int i = 0; i < MAX_SP; i++) {
+    swap_mask[i] = 0;
+  }
+  release(&swap_lock);
+  
+  printf("Swap space initialized: %d slots available.\n", MAX_SP);
+}
+
+
+// this function converts the virtual address to physical address
+// Returns the physical address of a specific swap slot
+void* get_swap_addr(int index) {
+  if(index < 0 || index >= MAX_SP) {
+    panic("get_swap_addr: invalid index");
+  }
+  // swap_space[index] acts as a pointer to the start of that row
+  return (void*)swap_space[index]; 
+}
+// find a free index , if found return 1 else -1
+// Finds the first empty slot in the swap space
+// Returns the index (0 to 4095), or -1 if completely full
+int alloc_swap_index(void) {
+  acquire(&swap_lock);
+  for(int i = 0; i < MAX_SP; i++) {
+    if(swap_mask[i] == 0) {
+      swap_mask[i] = 1; // Mark as used
+      release(&swap_lock);
+      return i;
+    }
+  }
+  release(&swap_lock);
+  return -1; // Out of swap space
+}
+
+// Frees a slot in the swap space
+void free_swap_index(int index) {
+  if(index < 0 || index >= MAX_SP) {
+    panic("free_swap_index: invalid index");
+  }
+  
+  acquire(&swap_lock);
+  swap_mask[index] = 0; // Mark as free
+  release(&swap_lock);
+}
+
+
+uint64 evict_page(void) {
+  int victim_idx = -1;
+  int lowest_priority_seen = -1; //higher qlevel means lower priority, so -1 is base case
+
+  acquire(&frametable.lock);
+
+  // The Clock Sweep: Maximum 2 passes. 
+  // Pass 0: Find an unreferenced page (rb == 0), clear referenced pages (rb = 1 -> 0).
+  // Pass 1: If Pass 0 found nothing, all bits are now 0, so we are guaranteed to find a victim.
+  for (int sweep = 0; sweep < 2; sweep++) {
+    for (int i = 0; i < NFRAMES; i++) {
+      
+      int curr_idx = frametable.clock_p;
+      struct frame *f = &frametable.f[curr_idx];
+
+      frametable.clock_p = (frametable.clock_p + 1) % NFRAMES;
+
+      // Skip empty frames or kernel frames
+      if (!f->is_used || f->p == 0) continue;
+
+      // Concurrency guard: Do not evict memory of a process running on another CPU
+      if (f->p->state == RUNNING && f->p != myproc()) continue;
+
+      // Clock Algorithm logic
+      if (f->rb == 1) {
+        f->rb = 0; // Give this page a second chance
+      } else {
+        // We found a candidate (rb == 0). Now check if it's the best victim (lowest priority).
+        if (victim_idx == -1 || f->p->qlevel > lowest_priority_seen) {
+          victim_idx = curr_idx;
+          lowest_priority_seen = f->p->qlevel;
+        }
+      }
+    }
+    
+    // If we found at least one victim in this sweep, we can stop searching.
+    if (victim_idx != -1) {
+      break; 
+    }
+  }
+
+  // Panic if memory is completely deadlocked
+  if (victim_idx == -1) {
+    panic("evict_page: out of memory, no evictable pages found");
+  }
+
+  // Evict the chosen victim to Swap
+  struct frame *victim = &frametable.f[victim_idx];
+  struct proc *p = victim->p;
+  uint64 va = victim->va;
+
+  pte_t *pte = walk(p->pagetable, va, 0);
+  if (pte == 0 || (*pte & PTE_V) == 0) {
+    panic("evict_page: victim PTE is invalid");
+  }
+
+  uint64 pa = PTE2PA(*pte);
+
+  // Get a slot in the in-memory swap space
+  int swp_idx = alloc_swap_index();
+  if (swp_idx < 0) {
+    panic("evict_page: swap space is entirely full (OOM)");
+  }
+
+  // Copy the physical page to the swap array
+  acquire(&swap_l);
+  memmove(get_swap_addr(swp_idx), (void*)pa, PGSIZE);
+  release(&swap_l);
+
+  // Update Page Table and Process Stats
+  
+  uint flags = PTE_FLAGS(*pte);
+  // Store the swap index in the upper bits, turn off Valid bit, turn on Swap bit
+  *pte = (swp_idx << 10) | (flags & ~PTE_V) | PTE_S;
+  
+  sfence_vma();
+
+  p->page_evicted++;
+  p->page_swap_out++;
+  p->resident_pages--;
+
+  // Free the frame table entry
+  victim->is_used = 0;
+  victim->p = 0;
+  victim->va = 0;
+  
+  release(&frametable.lock);
+  
+  return pa; // Return the newly freed physical address
+}
+
+
 
 // Make a direct-map page table for the kernel.
 pagetable_t
@@ -41,6 +207,7 @@ kvmmake(void)
   // map kernel data and the physical RAM we'll make use of.
   kvmmap(kpgtbl, (uint64)etext, (uint64)etext, PHYSTOP-(uint64)etext, PTE_R | PTE_W);
 
+  kvmmap(kpgtbl, SWAP_BASE, SWAP_BASE, MAX_SP * PGSIZE, PTE_R | PTE_W);
   // map the trampoline for trap entry/exit to
   // the highest virtual address in the kernel.
   kvmmap(kpgtbl, TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
@@ -202,7 +369,15 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
     if((pte = walk(pagetable, a, 0)) == 0) // leaf page table entry allocated?
       continue;   
     if((*pte & PTE_V) == 0)  // has physical page been allocated?
-      continue;
+      {
+        if(*pte & PTE_S)
+        {
+          int swap_index= (*pte)>>10;
+          free_swap_index(swap_index);
+          *pte=0;
+        }
+        continue;
+      }
     if(do_free){
       uint64 pa = PTE2PA(*pte);
       kfree((void*)pa);
@@ -225,6 +400,8 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
   oldsz = PGROUNDUP(oldsz);
   for(a = oldsz; a < newsz; a += PGSIZE){
     mem = kalloc();
+    if(mem==0)
+    mem=(char*)evict_page();
     if(mem == 0){
       uvmdealloc(pagetable, a, oldsz);
       return 0;
@@ -235,6 +412,14 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
+    acquire (&frametable.lock);
+    struct frame *f= &frametable.f[((uint64)mem- KERNBASE)/PGSIZE];
+    f->is_used=1;
+    f->p=myproc();
+    f->va=a;
+    f->rb=1;
+    release(&frametable.lock);
+    myproc()->resident_pages++;
   }
   return newsz;
 }
@@ -294,26 +479,72 @@ uvmfree(pagetable_t pagetable, uint64 sz)
 // returns 0 on success, -1 on failure.
 // frees any allocated pages on failure.
 int
-uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
+uvmcopy(pagetable_t old, pagetable_t new, uint64 sz, struct proc* np)
 {
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
+  uint64 mem;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
-      continue;   // page table entry hasn't been allocated
-    if((*pte & PTE_V) == 0)
-      continue;   // physical page hasn't been allocated
-    pa = PTE2PA(*pte);
-    flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
+      continue;
+    
+    if((*pte & PTE_V)) {
+      pa = PTE2PA(*pte);
+      flags = PTE_FLAGS(*pte);
+      mem = (uint64)kalloc();
+      if(mem == 0){
+        mem = evict_page();
+        if(mem == 0)
+          goto err;
+      }
+      
+      memmove((void*)mem, (char*)pa, PGSIZE);
+      
+      if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
+        kfree((void*)mem);
+        goto err;
+      }
+
+      acquire(&frametable.lock);
+      struct frame *f = &frametable.f[((uint64)mem - KERNBASE) / PGSIZE];
+      f->is_used = 1;
+      f->p = np;
+      f->va = i;
+      f->rb = 1;
+      release(&frametable.lock);
+      np->resident_pages++;
+    } 
+
+    else if((*pte & PTE_S)) {
+      int swap_index = (*pte) >> 10;
+      flags = (PTE_FLAGS(*pte) & ~PTE_S) | PTE_V;
+
+      mem = (uint64)kalloc();
+      if(mem == 0){
+        mem = (uint64)evict_page();
+        if(mem == 0) goto err;
+      }
+
+      memmove((void*)mem, get_swap_addr(swap_index), PGSIZE);
+
+      if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
+        kfree((void*)mem);
+        goto err;
+      }
+
+      acquire(&frametable.lock);
+      struct frame *f = &frametable.f[((uint64)mem - KERNBASE) / PGSIZE];
+      f->is_used = 1;
+      f->p = np;
+      f->va = i;
+      f->rb = 1;
+      release(&frametable.lock);
+      np->resident_pages++;
+    }
+    else {
+      continue; 
     }
   }
   return 0;
@@ -454,21 +685,85 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
 {
   uint64 mem;
   struct proc *p = myproc();
+  p->page_faults++;
 
   if (va >= p->sz)
     return 0;
   va = PGROUNDDOWN(va);
+
+  pte_t *pte = walk(pagetable, va , 1);
+  if(pte==0)
+    panic("error in vmfault : pte not valid 1");
+
+  if(pte && (*pte & PTE_S)){
+    int swap_index = (*pte) >> 10;
+    uint64 mem = (uint64)kalloc();
+
+    if(mem == 0){
+      mem = evict_page(); 
+    }
+
+    memmove((void*)mem, get_swap_addr(swap_index), PGSIZE);
+
+    if(mem == 0)
+      panic("error in vmfault(swap) : mem == 0");
+
+    free_swap_index(swap_index); 
+    uint flags = PTE_FLAGS(*pte);
+    *pte = PA2PTE(mem) | (flags & ~PTE_S) | PTE_V;
+
+    p->page_swap_in++; 
+    p->resident_pages++;
+
+    if(*pte == 0)
+      panic("Invalid pte");
+    sfence_vma();
+
+    acquire(&frametable.lock);
+    struct frame *f = &frametable.f[((uint64)mem - KERNBASE) / PGSIZE];
+    f->is_used = 1;
+    f->p = p;
+    f->va = va;
+    f->rb = 1;
+    release(&frametable.lock);
+
+    return mem;
+  }
+
   if(ismapped(pagetable, va)) {
     return 0;
   }
   mem = (uint64) kalloc();
+
+  if(mem == 0){
+    mem = evict_page();
+  }
+
   if(mem == 0)
-    return 0;
+    panic("error in vmfault : mem == 0");
+
   memset((void *) mem, 0, PGSIZE);
+
+  p->resident_pages++;
+
+  // printf("hi\n");
   if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
     kfree((void *)mem);
     return 0;
   }
+  //*pte = PA2PTE(mem) | PTE_V | PTE_U | PTE_R | PTE_W;
+  if(*pte == 0)
+    panic("Invalid pte 2");
+  sfence_vma();
+
+  acquire(&frametable.lock);
+  struct frame *f = &frametable.f[(mem - KERNBASE) / PGSIZE];
+  f->is_used = 1;
+  f->p = p;
+  f->va = va;
+  f->rb = 1;
+  release(&frametable.lock);
+
   return mem;
 }
 

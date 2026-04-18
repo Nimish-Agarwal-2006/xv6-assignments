@@ -21,7 +21,17 @@ sys_getpid(void)
 {
   return myproc()->pid;
 }
+uint64
+sys_getpid2(void)
+{
+  return myproc()->pid;
+}
 
+uint64
+sys_getppid(void)
+{
+  return kgetppid();
+}
 uint64
 sys_fork(void)
 {
@@ -106,4 +116,76 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+uint64
+sys_hello(void)
+{
+  printf("Hello from the kernel!\n");
+  return 0;
+}
+
+uint64
+sys_getchildsyscount(void)
+{
+  int pid;
+  argint(0,&pid);
+  return kgetchildsyscount(pid);
+}
+
+uint64
+sys_getsyscount(void)
+{
+  return myproc()->no_of_syscall;
+}
+
+uint64
+sys_getnumchild(void)
+{
+  uint64 s;
+  argaddr(0, &s);
+  return kgetnumchild(s);
+}
+
+
+uint64
+sys_getlevel(void)
+{
+  return myproc()->qlevel;
+}
+
+
+uint64
+sys_getmlfqinfo(void)
+{
+  int pid;
+  uint64 info_ptr;
+  argint(0,&pid);
+  argaddr(1,&info_ptr);
+  return kgetmlfqinfo(pid,info_ptr);
+}
+
+uint64
+sys_getpinfo(void){
+  struct proc* p = myproc();
+  acquire(&p->lock);
+  printf("\n --- PID:%d STATS ---\n", p->pid);
+  printf("Total number of ticks per qlevel\n");
+  for(int i = 0; i < NQUEUE; i++){
+    printf("LEVEL:%d\t->%d\n", i, p->qticks[i]);
+  }
+  printf("Number of times rescheduled:%d\n", p->times_scheduled);
+  printf("Number of syscount:%d\n", p->no_of_syscall);
+  release(&p->lock);
+  return 0;
+}
+
+
+uint64
+sys_getvmstats(void){
+  int pid;
+  uint64 info_ptr;
+  argint(0, &pid);
+  argaddr(1, &info_ptr);
+  return kgetvmstats(pid, info_ptr);
 }
